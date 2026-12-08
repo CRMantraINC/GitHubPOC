@@ -1,0 +1,88 @@
+
+name: Salesforce Automated Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'force-app/**'
+      - 'sfdx-project.json'
+      - '.forceignore'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-poc-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Salesforce
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: github-poc-target
+    timeout-minutes: 180
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install --global @salesforce/cli
+          sf --version
+
+      - name: Authenticate Salesforce
+        env:
+          SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+          SF_CLIENT_SECRET: ${{ secrets.SF_CLIENT_SECRET }}
+          SF_INSTANCE_URL: ${{ secrets.SF_INSTANCE_URL }}
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl --silent --show-error --fail \
+            --request POST \
+            "${SF_INSTANCE_URL%/}/services/oauth2/token" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_id=$SF_CLIENT_ID" \
+            --data-urlencode "client_secret=$SF_CLIENT_SECRET")
+
+          TOKEN=$(echo "$RESPONSE" | jq -er '.access_token')
+          INSTANCE=$(echo "$RESPONSE" | jq -er '.instance_url')
+
+          echo "::add-mask::$TOKEN"
+
+          export SF_ACCESS_TOKEN="$TOKEN"
+
+          sf org login access-token \
+            --instance-url "$INSTANCE" \
+            --alias TargetOrg \
+            --no-prompt
+
+          echo "Salesforce authentication successful."
+
+      - name: Deploy Salesforce Metadata
+        if: github.event_name == 'push'
+        run: |
+          sf project deploy start \
+            --source-dir force-app \
+            --target-org TargetOrg \
+            --test-level RunLocalTests \
+            --wait 120
+
+      - name: Cleanup Authentication
+        if: always()
+        run: |
+          sf org logout --target-org TargetOrg --no-prompt || true
