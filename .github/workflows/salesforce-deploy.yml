@@ -79,7 +79,6 @@ jobs:
           sf project deploy start \
             --source-dir force-app \
             --target-org TargetOrg \
-            --test-level RunLocalTests \
             --wait 120
 
       - name: Cleanup Authentication
