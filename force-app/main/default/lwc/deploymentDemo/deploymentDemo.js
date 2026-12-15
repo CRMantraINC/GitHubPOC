@@ -17,4 +17,22 @@ export default class DeploymentDemo extends LightningElement {
             ? `Welcome, ${name}!`
             : 'Welcome to Salesforce!';
     }
+
+    connectedCallback() {
+        this.fetchAccounts();
+    }
+
+    fetchAccounts() {
+        getAllAccounts()
+            .then(result => {
+                this.accounts = result;
+                this.error = undefined;
+
+                console.log('Accounts:', JSON.stringify(result));
+            })
+            .catch(error => {
+                this.error = error;
+                console.error('Error fetching accounts:', error);
+            });
+    }
 }
