@@ -1,4 +1,5 @@
 import { LightningElement } from 'lwc';
+import getAllAccounts from '@salesforce/apex/AccountFetchController.getAllAccounts';    
 
 export default class DeploymentDemo extends LightningElement {
 

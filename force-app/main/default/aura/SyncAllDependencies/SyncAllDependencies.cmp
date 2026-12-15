@@ -1,0 +1,13 @@
+<aura:component controller="MemberDependencyMongoSync" implements="force:lightningQuickAction,force:hasRecordId" access="global">
+    
+    <!-- Confirmation text above the button -->
+    <div style="margin-bottom: 10px; font-weight: bold;">
+        Are you sure you want to sync all member dependency data to the runtime server?
+    </div>
+    
+    <lightning:button 
+        label="Sync" 
+        title="Sync" 
+        onclick="{!c.handleClick}" 
+        variant="brand"/>
+    </aura:component>
