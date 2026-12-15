@@ -22,7 +22,7 @@ export default class DeploymentDemo extends LightningElement {
         this.fetchAccounts();
     }
 
-    fetchAccounts() {
+    fetchAccountsgit branch --show-current() {
         getAllAccounts()
             .then(result => {
                 this.accounts = result;
