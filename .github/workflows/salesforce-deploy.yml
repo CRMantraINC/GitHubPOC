@@ -11,9 +11,17 @@ on:
       - '.forceignore'
 
   workflow_dispatch:
+    inputs:
+      full_deployment:
+        description: 'Perform full deployment'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
+  deployments: write
 
 concurrency:
   group: salesforce-poc-deployment
@@ -32,6 +40,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js
@@ -44,7 +53,140 @@ jobs:
           npm install --global @salesforce/cli
           sf --version
 
+      - name: Install SFDX Git Delta
+        run: |
+          echo y | sf plugins install sfdx-git-delta
+          sf plugins
+
+      - name: Determine Deployment Baseline
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL_DEPLOYMENT: ${{ inputs.full_deployment }}
+        run: |
+          set -euo pipefail
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          BASE_SHA=""
+
+          DEPLOYMENTS=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/deployments?environment=github-poc-target&task=salesforce-metadata-deploy&per_page=100" \
+            --jq '.[] | [.id, .sha] | @tsv')
+
+          while IFS=$'\t' read -r DEPLOY_ID SHA; do
+
+            [ -z "$DEPLOY_ID" ] && continue
+
+            CONFIRMED=$(gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/deployments/$DEPLOY_ID/statuses?per_page=100" \
+              --jq '.[] |
+                select(.state == "success") |
+                select(.description == "Salesforce deployment succeeded") |
+                .id')
+
+            if [ -n "$CONFIRMED" ]; then
+              BASE_SHA="$SHA"
+              break
+            fi
+
+          done <<< "$DEPLOYMENTS"
+
+          echo "Current commit: $HEAD_SHA"
+          echo "Last successful commit: $BASE_SHA"
+
+          if [ -n "$BASE_SHA" ]; then
+            if ! git merge-base --is-ancestor \
+              "$BASE_SHA" "$HEAD_SHA"; then
+              echo "Invalid or outdated deployment commit."
+              exit 1
+            fi
+          fi
+
+          if [ "$FULL_DEPLOYMENT" = "true" ]; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "Full deployment requested."
+            exit 0
+          fi
+
+          if [ -z "$BASE_SHA" ]; then
+            echo "No deployment baseline found."
+            echo "Run an initial manual full deployment."
+            exit 1
+          fi
+
+          if ! git diff --quiet "$BASE_SHA" "$HEAD_SHA" \
+            -- sfdx-project.json .forceignore; then
+            echo "Project deployment configuration changed."
+            echo "Review the changes and request a full deployment."
+            exit 1
+          fi
+
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "mode=delta" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Delta Package
+        if: steps.baseline.outputs.mode == 'delta'
+        env:
+          BASE_SHA: ${{ steps.baseline.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p delta
+
+          sf sgd source delta \
+            --from "$BASE_SHA" \
+            --to HEAD \
+            --output-dir delta \
+            --source-dir force-app
+
+          echo "Generated deployment package:"
+          cat delta/package/package.xml
+
+          echo "Generated destructive changes:"
+          cat delta/destructiveChanges/destructiveChanges.xml
+
+      - name: Check Delta Package
+        id: package
+        if: steps.baseline.outputs.mode == 'delta'
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          ns = {
+              "m": "http://soap.sforce.com/2006/04/metadata"
+          }
+
+          package = ET.parse("delta/package/package.xml")
+          destructive = ET.parse(
+              "delta/destructiveChanges/destructiveChanges.xml"
+          )
+
+          deleted = destructive.findall(".//m:members", ns)
+          members = package.findall(".//m:members", ns)
+
+          if deleted:
+              print("Deleted metadata detected.")
+              print("Manual review is required.")
+              raise SystemExit(1)
+
+          required = "true" if members else "false"
+
+          print(f"Components to deploy: {len(members)}")
+
+          if not members:
+              print("No deployable metadata changes found.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"required={required}\n")
+          PY
+
       - name: Authenticate Salesforce
+        if: >
+          steps.baseline.outputs.mode == 'full' ||
+          steps.package.outputs.required == 'true'
         env:
           SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
           SF_CLIENT_SECRET: ${{ secrets.SF_CLIENT_SECRET }}
@@ -74,12 +216,113 @@ jobs:
           echo "Salesforce authentication successful."
 
       - name: Deploy Salesforce Metadata
-        if: github.event_name == 'push'
+        id: deployment
+        if: >
+          steps.baseline.outputs.mode == 'full' ||
+          steps.package.outputs.required == 'true'
+        env:
+          DEPLOYMENT_MODE: ${{ steps.baseline.outputs.mode }}
         run: |
-          sf project deploy start \
-            --source-dir force-app \
-            --target-org TargetOrg \
-            --wait 120
+          set -euo pipefail
+
+          if [ "$DEPLOYMENT_MODE" = "full" ]; then
+
+            echo "Executing full-source deployment."
+
+            sf project deploy start \
+              --source-dir force-app \
+              --target-org TargetOrg \
+              --wait 120 \
+              --json > deployment-result.json || {
+                cat deployment-result.json
+                exit 1
+              }
+
+          else
+
+            echo "Executing delta deployment."
+
+            sf project deploy start \
+              --manifest delta/package/package.xml \
+              --target-org TargetOrg \
+              --wait 120 \
+              --json > deployment-result.json || {
+                cat deployment-result.json
+                exit 1
+              }
+
+          fi
+
+          cat deployment-result.json
+
+          STATUS=$(jq -r '.result.status // empty' \
+            deployment-result.json)
+
+          DEPLOY_ID=$(jq -r '.result.id // empty' \
+            deployment-result.json)
+
+          echo "Deployment ID: $DEPLOY_ID"
+          echo "Deployment status: $STATUS"
+
+          if [ "$STATUS" != "Succeeded" ]; then
+            echo "Salesforce deployment not confirmed successful."
+            exit 1
+          fi
+
+          if [ -z "$DEPLOY_ID" ]; then
+            echo "Salesforce deployment ID is missing."
+            exit 1
+          fi
+
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+          echo "deployment_id=$DEPLOY_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Record Successful Deployment
+        if: steps.deployment.outputs.deployed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SF_DEPLOY_ID: ${{ steps.deployment.outputs.deployment_id }}
+        run: |
+          set -euo pipefail
+
+          DEPLOY_ID=$(jq -n \
+            --arg ref "$GITHUB_SHA" \
+            --arg sf_id "$SF_DEPLOY_ID" \
+            '{
+              ref: $ref,
+              task: "salesforce-metadata-deploy",
+              environment: "github-poc-target",
+              auto_merge: false,
+              required_contexts: [],
+              production_environment: false,
+              description: "Confirmed Salesforce metadata deployment",
+              payload: {
+                salesforce_deployment_id: $sf_id
+              }
+            }' | gh api \
+              --method POST \
+              "repos/$GITHUB_REPOSITORY/deployments" \
+              --input - \
+              --jq '.id')
+
+          gh api \
+            --method POST \
+            "repos/$GITHUB_REPOSITORY/deployments/$DEPLOY_ID/statuses" \
+            -f state="success" \
+            -F auto_inactive=false \
+            -f description="Salesforce deployment succeeded" \
+            -f log_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          echo "Deployment baseline recorded: $GITHUB_SHA"
+          echo "Salesforce deployment ID: $SF_DEPLOY_ID"
+
+      - name: Skip Empty Deployment
+        if: >
+          steps.baseline.outputs.mode == 'delta' &&
+          steps.package.outputs.required == 'false'
+        run: |
+          echo "No metadata changes to deploy."
+          echo "Existing deployment baseline retained."
 
       - name: Cleanup Authentication
         if: always()
