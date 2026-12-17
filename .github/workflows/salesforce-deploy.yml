@@ -277,6 +277,19 @@ jobs:
           echo "deployed=true" >> "$GITHUB_OUTPUT"
           echo "deployment_id=$DEPLOY_ID" >> "$GITHUB_OUTPUT"
 
+      - name: AI Deployment Failure Analysis
+        if: ${{ failure() && steps.deployment.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AI_MODEL: gpt-6-luna
+          BASE_SHA: ${{ steps.baseline.outputs.base_sha }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ai-venv"
+          source "$RUNNER_TEMP/ai-venv/bin/activate"
+          python -m pip install openai
+          python scripts/analyze_deployment.py
+
       - name: Record Successful Deployment
         if: steps.deployment.outputs.deployed == 'true'
         env:
