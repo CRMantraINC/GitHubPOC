@@ -1,0 +1,76 @@
+name: Salesforce Pre-Deployment Cleanup Analysis
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+jobs:
+  cleanup-analysis:
+    name: Salesforce Cleanup Analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install --global @salesforce/cli
+          sf --version
+
+      - name: Install Salesforce Code Analyzer
+        run: |
+          sf plugins install code-analyzer@latest
+          sf plugins
+
+      - name: Run Salesforce Code Analyzer
+        id: analyzer
+        uses: forcedotcom/run-code-analyzer@v2
+        with:
+          run-arguments: >-
+            --workspace .
+            --target force-app
+            --view detail
+            --output-file sfca_results.html
+            --output-file sfca_results.json
+          results-artifact-name: salesforce-cleanup-results
+          github-token: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
+
+      - name: Check Analyzer Execution
+        if: steps.analyzer.outputs.exit-code != '0'
+        run: |
+          echo "Code Analyzer did not complete successfully."
+          exit 1
